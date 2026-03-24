@@ -1,113 +1,152 @@
-# Database Schema
+대상 범위: - Auth DB - Redis - user-service와 연결되는 공통 식별자 핵심 원칙: - auth-service는 인증과 토큰 발급의 기준 시스템이다. - user-service는 사용자 도메인의 기준 시스템이다. - 두 서비스는 userId로 연결되며, DB를 직접 공유하지 않는다. ## 1. 저장소 전체 구성
+mermaid
+flowchart LR
+    A[Auth Service]
+    DB[(Auth DB)]
+    R[(Redis)]
+    U[User Service]
 
-## Overview
+    A --> DB
+    A --> R
+    A --> U
+## 2. Auth DB와 User DB의 경계
+mermaid
+flowchart TB
+    subgraph AuthDomain[Auth Service Domain]
+        A1[auth_accounts]
+        A2[auth_social_accounts]
+        A3[auth_audit_logs]
+        A4[auth_login_attempts optional]
+        A5[mfa_factors optional]
+    end
 
-이 서비스의 DB 스키마는 현재 JPA 엔티티 기준으로 관리됩니다.
+    subgraph UserDomain[User Service Domain]
+        U1[users]
+        U2[user_profiles]
+        U3[user_social_accounts]
+        U4[user_consents]
+    end
 
-- `dev` 프로필: [application-dev_db.yml](/Users/jhons/Downloads/BE/Auth-server/app/src/main/resources/dev/application-dev_db.yml) 에서 `spring.jpa.hibernate.ddl-auto: create`
-- `prod` 프로필: [application-prod_db.yml](/Users/jhons/Downloads/BE/Auth-server/app/src/main/resources/prod/application-prod_db.yml) 에서 `jpa.hibernate.ddl-auto: none`
-- 개발용 MySQL 초기화 스크립트는 DB와 계정만 생성하며, 테이블 생성은 애플리케이션(JPA)이 담당합니다.
+    A1 -. userId .-> U1
+    A2 -. userId .-> U1
+## 3. Auth DB ER 다이어그램
+mermaid
+erDiagram
+    AUTH_ACCOUNTS {
+        UUID id PK
+        UUID user_id UK
+        varchar login_id UK
+        varchar email
+        varchar password_hash
+        boolean account_locked
+        int failed_login_count
+        datetime password_updated_at
+        datetime last_login_at
+        datetime created_at
+        datetime updated_at
+    }
 
-초기 DB 생성 스크립트:
-- dev: [docker/services/mysql/dev/init.sql](/Users/jhons/Downloads/BE/Auth-server/docker/services/mysql/dev/init.sql)
-- prod: [docker/services/mysql/prod/init.sql](/Users/jhons/Downloads/BE/Auth-server/docker/services/mysql/prod/init.sql)
+    AUTH_SOCIAL_ACCOUNTS {
+        bigint id PK
+        bigint user_id
+        varchar provider
+        varchar provider_user_key
+        varchar provider_email
+        datetime linked_at
+        datetime created_at
+    }
 
-## Tables
+    AUTH_AUDIT_LOGS {
+        UUID id PK
+        UUID user_id
+        UUID auth_account_id
+        varchar event_type
+        varchar ip
+        varchar user_agent
+        varchar result
+        text metadata_json
+        datetime created_at
+    }
 
-### `auth_accounts`
+    AUTH_LOGIN_ATTEMPTS {
+        UUID id PK
+        varchar login_id
+        varchar ip
+        varchar result
+        datetime attempted_at
+    }
 
-인증 계정의 기본 정보를 저장합니다.
+    MFA_FACTORS {
+        UUID id PK
+        UUID user_id
+        varchar factor_type
+        varchar secret_ref
+        boolean enabled
+        datetime created_at
+        datetime updated_at
+    }
 
-엔티티: [Auth.java](/Users/jhons/Downloads/BE/Auth-server/app/src/main/java/com/authservice/app/domain/auth/entity/Auth.java)
+    AUTH_ACCOUNTS ||--o{ AUTH_SOCIAL_ACCOUNTS : has
+    AUTH_ACCOUNTS ||--o{ AUTH_AUDIT_LOGS : writes
+    AUTH_ACCOUNTS ||--o{ MFA_FACTORS : owns
+## 4. 권장 테이블 역할 ### 4.1 auth_accounts 인증 가능한 계정의 기준 테이블이다. 권장 컬럼: - id - user_id - login_id - email - password_hash - account_locked - failed_login_count - password_updated_at - last_login_at - created_at - updated_at 역할: - credential 검증의 기준 - 비밀번호 해시 저장 - 잠금 상태와 로그인 실패 횟수 관리 ### 4.2 auth_social_accounts OAuth2 provider와 내부 사용자 식별자의 인증 관점 매핑 테이블이다. 권장 컬럼: - id - user_id - provider - provider_user_key - provider_email - linked_at - created_at 역할: - provider identity와 내부 userId 연결 - SSO 로그인 시 기존 사용자 판별 ### 4.3 auth_audit_logs 인증 보안 이벤트의 감사 로그 테이블이다. 권장 컬럼: - id - user_id - auth_account_id - event_type - ip - user_agent - result - metadata_json - created_at 예시 이벤트: - LOGIN_SUCCESS - LOGIN_FAILURE - TOKEN_REFRESH - LOGOUT - PASSWORD_CHANGED - SSO_LOGIN_SUCCESS ### 4.4 auth_login_attempts 로그인 시도 이력을 별도 관리할 경우 사용하는 테이블이다. 역할: - brute-force 대응 - IP / 계정별 rate limit 분석 - 이상 로그인 탐지 ### 4.5 mfa_factors MFA를 도입할 경우 사용하는 선택 테이블이다. 역할: - TOTP, WebAuthn, SMS 같은 factor 관리 ## 5. Redis 저장 구조 Redis에는 짧은 수명 또는 세션성 인증 데이터를 둔다.
+mermaid
+flowchart TB
+    R1[refresh:userId:deviceId]
+    R2[refresh:jti]
+    R3[revoked:access:jti]
+    R4[sso:session:sid]
+    R5[sso:ticket:ticketId]
+    R6[oauth:state:state]
+    R7[oauth:nonce:nonce]
+## 6. Redis 키 역할 ### 6.1 refresh token 관련 - refresh:jti:{jti} - refresh token 메타데이터 - userId, sid, deviceId, expiresAt - refresh:user:{userId}:{deviceId} - 사용자와 디바이스 기준 활성 refresh 상태 ### 6.2 revoke 관련 - revoked:access:{jti} - 강제 로그아웃 또는 예외적 access token 폐기 표시 ### 6.3 SSO 관련 - sso:session:{sid} - SSO 인증 세션 - userId, provider, createdAt, expiresAt - sso:ticket:{ticketId} - 일회성 교환 ticket ### 6.4 OAuth2 state / nonce - oauth:state:{state} - oauth:nonce:{nonce} 역할: - CSRF 및 replay 방지 ## 7. 로그인 시 저장 흐름
+mermaid
+sequenceDiagram
+    autonumber
+    participant A as Auth Service
+    participant DB as Auth DB
+    participant U as User Service
+    participant R as Redis
 
-| Column | Type | Null | Notes |
-|---|---|---|---|
-| `id` | `BINARY(16)` | No | PK, UUID |
-| `user_id` | `BINARY(16)` | No | 사용자 식별자, Unique |
-| `login_id` | `VARCHAR` | No | 로그인 ID, Unique |
-| `password_hash` | `VARCHAR` | No | 비밀번호 해시 |
-| `account_locked` | `BOOLEAN` | No | 계정 잠금 여부 |
-| `failed_login_count` | `INT` | No | 로그인 실패 횟수 |
-| `password_updated_at` | `DATETIME` | No | 비밀번호 갱신 시각 |
-| `last_login_at` | `DATETIME` | Yes | 마지막 로그인 시각 |
-| `created_at` | `DATETIME` | No | 생성 시각 |
-| `updated_at` | `DATETIME` | No | 수정 시각 |
+    A->>DB: Find auth_accounts by login_id
+    DB-->>A: auth account
+    A->>A: Verify password hash
+    A->>U: Get user role/status by userId
+    U-->>A: role/status
+    A->>R: Save refresh:jti
+    A->>R: Save refresh:user:userId:deviceId
+    A->>DB: Insert auth_audit_logs
+## 8. OAuth2 / SSO 시 저장 흐름
+mermaid
+sequenceDiagram
+    autonumber
+    participant A as Auth Service
+    participant R as Redis
+    participant DB as Auth DB
+    participant U as User Service
 
-비고:
-- `user_id`, `login_id` 는 엔티티에서 unique 제약을 가집니다.
-- 이메일은 `user-service`의 사용자 마스터 데이터로 관리하고, `auth_accounts`에는 중복 저장하지 않습니다.
-- `created_at`, `updated_at`, `password_updated_at` 는 엔티티 라이프사이클 콜백으로 세팅됩니다.
+    A->>R: Save oauth:state and nonce
+    A->>U: Find user by social provider info
+    alt existing user
+        U-->>A: userId
+    else new user
+        A->>U: Create social user
+        U-->>A: userId
+    end
+    A->>DB: Upsert auth_social_accounts
+    A->>R: Save sso:session
+    A->>R: Save refresh token metadata
+    A->>DB: Insert auth_audit_logs
+## 9. 회원가입 시 저장 흐름
+mermaid
+sequenceDiagram
+    autonumber
+    participant U as User Service
+    participant A as Auth Service
+    participant DB as Auth DB
 
-### `auth_login_attempts`
-
-로그인 시도 이력을 저장합니다.
-
-엔티티: [AuthLoginAttempt.java](/Users/jhons/Downloads/BE/Auth-server/app/src/main/java/com/authservice/app/domain/auth/entity/AuthLoginAttempt.java)
-
-| Column | Type | Null | Notes |
-|---|---|---|---|
-| `id` | `BINARY(16)` | No | PK, UUID |
-| `login_id` | `VARCHAR` | No | 로그인 시도 대상 ID |
-| `ip` | `VARCHAR` | Yes | 요청 IP |
-| `result` | `VARCHAR` | No | `SUCCESS` 또는 `FAILURE` |
-| `attempted_at` | `DATETIME` | No | 시도 시각 |
-
-비고:
-- 현재 엔티티에는 별도 인덱스 정의가 없습니다.
-
-### `auth_social_accounts`
-
-소셜 로그인 연동 계정을 저장합니다.
-
-엔티티: [AuthSocialAccount.java](/Users/jhons/Downloads/BE/Auth-server/app/src/main/java/com/authservice/app/domain/auth/entity/AuthSocialAccount.java)
-
-| Column | Type | Null | Notes |
-|---|---|---|---|
-| `id` | `BINARY(16)` | No | PK, UUID |
-| `user_id` | `BINARY(16)` | No | 내부 사용자 식별자 |
-| `provider` | `VARCHAR` | No | 소셜 제공자 |
-| `provider_user_key` | `VARCHAR` | No | 제공자별 사용자 키 |
-| `provider_email` | `VARCHAR` | Yes | 제공자 이메일 |
-| `linked_at` | `DATETIME` | No | 마지막 연동 시각 |
-| `created_at` | `DATETIME` | No | 생성 시각 |
-
-비고:
-- 현재 엔티티에는 `provider + provider_user_key` 유니크 제약이 선언되어 있지 않습니다.
-
-### `mfa_factors`
-
-MFA 수단 정보를 저장합니다.
-
-엔티티: [MfaFactor.java](/Users/jhons/Downloads/BE/Auth-server/app/src/main/java/com/authservice/app/domain/auth/entity/MfaFactor.java)
-
-| Column | Type | Null | Notes |
-|---|---|---|---|
-| `id` | `BINARY(16)` | No | PK, UUID |
-| `user_id` | `BINARY(16)` | No | 내부 사용자 식별자 |
-| `factor_type` | `VARCHAR` | No | MFA 수단 타입 |
-| `secret_ref` | `VARCHAR` | No | 시크릿 참조값 |
-| `enabled` | `BOOLEAN` | No | 활성화 여부 |
-| `created_at` | `DATETIME` | No | 생성 시각 |
-| `updated_at` | `DATETIME` | No | 수정 시각 |
-
-## Removed Table
-
-### `auth_audit_logs`
-
-감사 로그 기능 제거와 함께 더 이상 사용하지 않습니다.
-
-- 제거 대상에는 `AuthAuditLog`, `AuthAuditService`, `AuthAuditLogRepository` 구현이 포함됩니다.
-
-이미 운영 DB에 테이블이 있다면 현재는 미사용 상태이며, 실제 삭제는 별도 마이그레이션으로 관리하는 것이 안전합니다.
-
-## Relationships
-
-- `auth_accounts.user_id` 는 외부 `user-service` 의 사용자 식별자를 참조하는 개념적 키입니다.
-- `auth_social_accounts.user_id` 와 `mfa_factors.user_id` 도 같은 사용자 식별자를 사용합니다.
-- 현재 JPA 엔티티에는 `@ManyToOne`, `@OneToMany`, FK 제약이 선언되어 있지 않습니다.
-
-## Operational Notes
-
-- 개발 환경 기본값은 H2 MySQL 호환 모드입니다.
-- MySQL을 사용할 때도 UUID는 엔티티 정의상 `BINARY(16)` 기준입니다.
-- 운영 반영 시에는 JPA 자동 생성에 의존하지 말고 명시적 마이그레이션 스크립트로 관리하는 편이 안전합니다.
+    U->>A: POST /internal/auth/accounts
+    A->>DB: Insert auth_accounts
+    A->>DB: Insert auth_audit_logs
+    A-->>U: account created
+## 10. 설계 원칙 - Auth DB는 auth-service만 읽고 쓴다. - User DB는 user-service만 읽고 쓴다. - 두 저장소는 userId로만 연결된다. - refresh token 원문은 가능하면 저장하지 않고 해시 또는 메타데이터를 저장한다. - Redis 키에는 TTL을 명확하게 둔다. - 감사 로그는 토큰 저장소와 분리해 보존 정책을 별도로 관리한다. - role, status는 필요 시 claim에 담을 수 있지만 기준 값은 user-service에 있다. ## 11. 한 줄 정리 - Auth DB는 인증 계정과 인증 이벤트를 위한 저장소다. - Redis는 refresh token, revoke 상태, SSO 세션, OAuth2 state를 위한 저장소다. - user-service 데이터는 참조 대상이지 auth-service의 직접 저장 대상이 아니다.
